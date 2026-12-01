@@ -1,0 +1,536 @@
+import { node, edge, tag, zone, rows, cells, note, bars } from '../scene.js';
+
+const tso = {
+  id: 'timestamp-oracle',
+  title: 'Time from one clock',
+  sub: 'Snapshot isolation needs one order of events across the whole cluster. DistDB gets it from a single timestamp oracle that never goes backwards, even across failovers.',
+  minutes: 7,
+  level: 'Intermediate',
+  metrics: [
+    { id: 'issued', label: 'Last issued' },
+    { id: 'limit', label: 'Limit (in Raft)' },
+    { id: 'rpcs', label: 'RPCs' },
+  ],
+  legend: [
+    { tone: 'violet', text: 'oracle' },
+    { tone: 'blue', text: 'request' },
+    { tone: 'red', text: 'skewed clock' },
+  ],
+  learn: [
+    ['Why machine clocks cannot order transactions', 1],
+    ['What a timestamp is made of', 2],
+    ['How the limit keeps time moving forward after a failover', 4],
+    ['How a deposed leader is stopped', 5],
+    ['Why batching made SQL 10× faster', 7],
+  ],
+  steps: [
+    {
+      label: 'Skew',
+      kind: 'problem',
+      title: 'Every machine\'s clock is a little wrong',
+      body: [
+        'Transaction timestamps decide who sees what. If each node stamped transactions with its own clock, a node running <b>5 seconds behind</b> would give a later transaction an earlier timestamp, and that transaction would miss writes that already committed.',
+        'Clocks drift, jump and get corrected. They are fine for logs, not for correctness.',
+      ],
+      add: [
+        node('a', 150, 130, 'node 1', { sub: '12:00:00.000', tone: 'slate', w: 150 }),
+        node('b', 400, 130, 'node 2', { sub: '11:59:55.210', tone: 'red', w: 150 }),
+        node('c', 650, 130, 'node 3', { sub: '12:00:03.904', tone: 'red', w: 150 }),
+        note('n', 150, 300, 'T1 commits on node 1 at 12:00:00.000\nT2 starts later on node 2 at 11:59:55.4 → "before" T1\nT2 cannot see T1\'s writes ✗', { tone: 'red' }),
+      ],
+      metrics: { issued: '—', limit: '—', rpcs: '—' },
+    },
+    {
+      label: 'One oracle',
+      kind: 'idea',
+      title: 'One ticket machine for the whole cluster',
+      body: [
+        'Only the <b>PD leader</b> hands out timestamps: the <b>timestamp oracle</b> (TSO). Since every timestamp comes from one place and only goes up, other machines\' clocks don\'t matter at all.',
+        'A timestamp is a 64-bit number: milliseconds shifted left by 18 bits, plus a logical counter, so <b>262,144 timestamps per millisecond</b>, comparable as plain longs.',
+      ],
+      clear: true,
+      add: [
+        node('pd', 400, 110, 'PD leader', { sub: 'timestamp oracle', tone: 'violet', w: 170, badge: 'TSO' }),
+        cells('bits', 150, 230, [
+          { v: 'physical: milliseconds', w: 330, tone: 'violet', sub: '46 bits' },
+          { v: 'logical', w: 170, tone: 'blue', sub: '18 bits' },
+        ]),
+        tag('ex', 400, 340, '1,763,035,200,000 << 18 | 7', { tone: 'violet' }),
+      ],
+      active: ['pd'],
+      metrics: { issued: '…000 | 7' },
+    },
+    {
+      label: 'The limit',
+      kind: 'how',
+      title: 'Leasing the future: the limit',
+      body: [
+        'Writing every timestamp to the PD\'s Raft log would be far too slow. Instead the leader stores a <b>limit</b>, 3 seconds ahead of now, with a conditional put in the PD\'s Raft group, and then hands out timestamps <b>below it from memory</b>.',
+        'Before the clock reaches the limit, it moves the limit forward again. A conditional put means two PD nodes that both think they lead cannot both move the same limit.',
+      ],
+      add: [
+        zone('raft', 590, 200, 196, 130, 'PD Raft group', { tone: 'violet' }),
+        rows('lim', 603, 250, 170, [{ c: ['tso-limit', 'now + 3 s'], tone: 'violet', s: 'hl' }], { cols: [1, 1] }),
+        edge('cp', 'pd', 'lim', { label: 'CPut(limit)', tone: 'violet' }),
+      ],
+      remove: ['ex'],
+      update: { bits: { x: 50 } },
+      active: ['cp'],
+      metrics: { limit: '12:00:03.000' },
+    },
+    {
+      label: 'Failover',
+      kind: 'failure',
+      title: 'Failover to a node whose clock is behind',
+      body: [
+        'The PD leader dies. The new leader\'s clock is <b>5 seconds behind</b>. If it simply started from its own clock, it would issue timestamps smaller than ones already handed out.',
+        'But before issuing anything, it reads the stored limit and starts <b>above</b> it: <code>max(limit, now) + 3 s</code>. Time never goes backwards.',
+      ],
+      callout: { kind: 'number', text: 'The chaos suite does exactly this on real processes: it skews clocks by 4 to 7 seconds, then kills the PD leader. Every audit still balanced.' },
+      clear: true,
+      add: [
+        node('old', 170, 110, 'old PD leader', { sub: 'issued up to 12:00:02.9', tone: 'slate', w: 200, state: 'down' }),
+        node('new', 170, 330, 'new PD leader', { sub: 'clock: 11:59:58', tone: 'red', w: 200 }),
+        zone('raft', 450, 180, 300, 140, 'PD Raft group', { tone: 'violet' }),
+        rows('lim', 480, 230, 240, [{ c: ['tso-limit', '12:00:03.000'], tone: 'violet', s: 'hl' }], { cols: [1, 1] }),
+        edge('rd', 'new', 'lim', { label: 'read limit', tone: 'blue', dir: 'both' }),
+        tag('st', 600, 400, 'issue from 12:00:03.000, not 11:59:58 ✓', { tone: 'green' }),
+      ],
+      active: ['rd', 'st'],
+      metrics: { issued: '> 12:00:03', limit: '12:00:06.000' },
+    },
+    {
+      label: 'Two leaders',
+      kind: 'failure',
+      title: 'A deposed leader that does not know it',
+      body: [
+        'Uniqueness is not enough. If T1 commits and T2 <b>then</b> begins, T2\'s start must be above T1\'s commit. A deposed PD leader, cut off but still reachable by some clients, could keep issuing small timestamps from its old limit.',
+        'So each batch first does a <b>linearizable read</b> of the limit through the PD group (a ReadIndex read). A leader cut off from its majority cannot complete it, and one that was replaced sees the new owner and refuses.',
+      ],
+      callout: { kind: 'bug', title: 'Planted bug T6', text: 'Issuing from the cached limit without re-reading it: at seed 129 a transaction read the bank "before the accounts were opened" and an account vanished.' },
+      update: { old: { state: undefined, sub: 'deposed, still answering', tone: 'red' } },
+      add: [edge('bad', 'old', 'lim', { label: 'ReadIndex fails → refuse', tone: 'red', dashed: true })],
+      active: ['bad'],
+    },
+    {
+      label: 'Batching',
+      kind: 'how',
+      title: 'Batching: one request for many timestamps',
+      body: [
+        'Every transaction needs two timestamps: start and commit. Under load that is a lot of round trips to one place.',
+        'So the client batches. While one request to the oracle is in flight, the others <b>wait in line</b>; when it returns, one RPC asks for as many timestamps as there are waiters. The leader serves them all from memory.',
+      ],
+      clear: true,
+      add: [
+        node('t1', 110, 90, 'txn', { tone: 'blue', w: 90 }),
+        node('t2', 110, 180, 'txn', { tone: 'blue', w: 90 }),
+        node('t3', 110, 270, 'txn', { tone: 'blue', w: 90 }),
+        node('t4', 110, 360, 'txn', { tone: 'blue', w: 90 }),
+        node('q', 340, 225, 'waiting line', { sub: '4 waiters', tone: 'slate', w: 150 }),
+        node('pd', 640, 225, 'PD leader', { sub: 'TSO', tone: 'violet', w: 150 }),
+        edge('e1', 't1', 'q', { tone: 'blue' }),
+        edge('e2', 't2', 'q', { tone: 'blue' }),
+        edge('e3', 't3', 'q', { tone: 'blue' }),
+        edge('e4', 't4', 'q', { tone: 'blue' }),
+        edge('one', 'q', 'pd', { label: 'count = 4', tone: 'violet', dir: 'both' }),
+      ],
+      active: ['one', 'e1', 'e2', 'e3', 'e4'],
+      metrics: { rpcs: '1 for 4 txns' },
+    },
+    {
+      label: '10×',
+      kind: 'result',
+      title: 'Measured: ten times the SQL throughput',
+      body: [
+        'With batching switched off (<code>--tune tso.batch=off</code>), SQL point updates on three data nodes with 32 connections drop from <b>67 to 6.5 a second</b>. Each transaction then pays two round trips through the PD\'s own Raft group.',
+        'Of every optimization in DistDB, this one pays the most.',
+      ],
+      clear: true,
+      add: [
+        note('h', 70, 110, 'SQL point updates per second, 32 connections', { size: 'big' }),
+        bars('b', 70, 160, 660, [
+          { label: 'one RPC per timestamp', value: 6.5, text: '6.5 /s', tone: 'slate' },
+          { label: 'batched', value: 67, text: '67 /s', tone: 'green' },
+        ], { gap: 60, labelW: 190 }),
+        tag('x', 400, 360, '10.3× faster', { tone: 'green' }),
+      ],
+      shot: { src: 'assets/shots/bench-ablation.png', cap: 'What each optimization buys, measured with it off and on' },
+      metrics: { rpcs: '10.3× fewer waits' },
+    },
+  ],
+};
+
+// one range of the transfer: data, lock and write columns
+const COLS = [0.55, 2.4];
+function kv(id, y, title, data, lock, write, o = {}) {
+  return rows(id, 290, y + 6, 470, [
+    { c: ['data', data], tone: 'blue', s: o.d },
+    { c: ['lock', lock], tone: lock === '—' ? 'slate' : 'amber', s: o.l ?? (lock === '—' ? 'dim' : 'lock') },
+    { c: ['write', write], tone: 'green', s: o.w },
+  ], { cols: COLS });
+}
+
+const percolator = {
+  id: 'percolator',
+  title: 'Percolator: commit across ranges',
+  sub: 'A bank transfer touches two ranges, each with its own Raft group. Percolator makes both writes visible at once, or neither, with no coordinator.',
+  minutes: 11,
+  level: 'Advanced',
+  metrics: [
+    { id: 'start', label: 'start_ts' },
+    { id: 'commit', label: 'commit_ts' },
+    { id: 'locks', label: 'Locks' },
+    { id: 'state', label: 'State' },
+  ],
+  legend: [
+    { tone: 'blue', text: 'data' },
+    { tone: 'amber', text: 'lock' },
+    { tone: 'green', text: 'commit record' },
+  ],
+  learn: [
+    ['Why a transfer needs a transaction', 1],
+    ['How snapshot reads work (MVCC)', 3],
+    ['What prewrite does, and what can make it fail', 4],
+    ['Why one key is the primary', 5],
+    ['The commit point', 7],
+    ['Why there is no coordinator', 9],
+  ],
+  steps: [
+    {
+      label: 'Two ranges',
+      kind: 'problem',
+      title: 'Two keys, two ranges, two Raft groups',
+      body: [
+        'Alice sends Bob 100. Alice\'s account lives in range r3, Bob\'s in r9: two different Raft groups, maybe on different machines. Raft makes each <b>single</b> write safe, but not the pair.',
+        'Done as two separate writes, a crash in between <b>destroys 100</b>, and a reader in between sees a total of 500 instead of 600.',
+      ],
+      add: [
+        node('cl', 120, 245, 'transfer', { sub: 'Alice → Bob · 100', tone: 'pink', w: 170 }),
+        zone('za', 270, 24, 510, 200, 'range r3 · key "alice"', { tone: 'pink' }),
+        zone('zb', 270, 256, 510, 200, 'range r9 · key "bob"', { tone: 'pink' }),
+        kv('ra', 74, 'Alice', 'alice@10 → 500', '—', 'alice@10 → data@10'),
+        kv('rb', 306, 'Bob', 'bob@10 → 100', '—', 'bob@10 → data@10'),
+      ],
+      active: ['cl'],
+      metrics: { start: '—', commit: '—', locks: '0', state: '—' },
+    },
+    {
+      label: 'start_ts',
+      kind: 'how',
+      title: 'Begin: take a start timestamp',
+      body: [
+        'The transaction asks the oracle for its <b>start timestamp</b>: 20. Everything it reads will come from the database as of time 20.',
+        'Each key has three columns. <b>data</b> holds values by the timestamp of the transaction that wrote them. <b>write</b> holds commit records, which make a version visible. <b>lock</b> holds at most one lock.',
+      ],
+      add: [
+        node('tso', 120, 70, 'TSO', { sub: 'PD leader', tone: 'violet', w: 120 }),
+        edge('ts', 'cl', 'tso', { label: 'start_ts = 20', tone: 'violet', dir: 'both' }),
+      ],
+      active: ['ts'],
+      metrics: { start: '20', state: 'running' },
+    },
+    {
+      label: 'Snapshot',
+      kind: 'idea',
+      title: 'Reads come from a snapshot',
+      body: [
+        'To read Alice, the transaction takes the newest <b>commit record at or below 20</b>, here <code>alice@10</code>, and reads the data it points to: 500. Bob: 100.',
+        'The new balances, 400 and 200, are <b>buffered in the client</b>. Nothing is written until commit, so nobody can see half a transfer.',
+      ],
+      callout: { kind: 'analogy', text: 'Carol runs an audit with start_ts 15. Whatever happens after, she reads the versions committed at or below 15: 500 + 100 = 600. Her audit always balances, even while transfers commit around her.' },
+      update: { ts: { state: 'dim', label: undefined } },
+      add: [
+        edge('r1', 'cl', 'ra', { label: 'read @20 → 500', tone: 'blue', la: [430, 192] }),
+        edge('r2', 'cl', 'rb', { label: 'read @20 → 100', tone: 'blue', la: [430, 424] }),
+      ],
+      active: ['r1', 'r2'],
+      metrics: { state: 'writes buffered' },
+    },
+    {
+      label: 'Prewrite',
+      kind: 'how',
+      title: 'Prewrite: write the data and a lock',
+      body: [
+        'At commit, the transaction <b>prewrites</b> every key: it writes the new value in the data column at its start timestamp, and a <b>lock</b>. Each prewrite is one Raft write in that key\'s range.',
+        'A prewrite fails if the key already has another transaction\'s lock (<code>KeyLocked</code>) or a commit record <b>newer than 20</b> (<code>WriteConflict</code>): someone else changed it since our snapshot. First committer wins.',
+      ],
+      update: {
+        r1: { label: 'prewrite', tone: 'amber' },
+        r2: { label: 'prewrite', tone: 'amber' },
+        ra: kv('ra', 74, 'Alice', 'alice@20 → 400  (new)', 'lock · start 20', 'alice@10 → data@10', { d: 'new' }),
+        rb: kv('rb', 306, 'Bob', 'bob@20 → 200  (new)', 'lock · start 20', 'bob@10 → data@10', { d: 'new' }),
+      },
+      active: ['r1', 'r2'],
+      metrics: { locks: '2', state: 'prewritten' },
+    },
+    {
+      label: 'Primary',
+      kind: 'idea',
+      title: 'One key is the primary',
+      body: [
+        'One key, the smallest, is the <b>primary</b>: here "alice". Every lock names it. Bob\'s lock does not decide anything; it just says <b>"for the outcome, ask alice"</b>.',
+        'The whole fate of the transaction will be decided by what happens to that one key.',
+      ],
+      update: {
+        ra: kv('ra', 74, 'Alice', 'alice@20 → 400', 'lock · start 20 · PRIMARY', 'alice@10 → data@10'),
+        rb: kv('rb', 306, 'Bob', 'bob@20 → 200', 'lock · start 20 · primary = alice', 'bob@10 → data@10'),
+        r1: { state: 'dim', label: undefined },
+        r2: { state: 'dim', label: undefined },
+      },
+      add: [edge('pt', 'rb', 'ra', { label: 'ask alice', tone: 'amber', dashed: true })],
+      active: ['pt', 'ra'],
+    },
+    {
+      label: 'commit_ts',
+      kind: 'how',
+      title: 'Take a commit timestamp, after every prewrite',
+      body: [
+        'Only once <b>every</b> prewrite has succeeded does the transaction ask the oracle for its <b>commit timestamp</b>: 21.',
+        'The order matters. Any reader whose start is above 21 was handed its timestamp after our locks existed, so it is guaranteed to find either our locks or our commit records, never the old values alone.',
+      ],
+      callout: { kind: 'bug', title: 'Planted bug T7', text: 'Taking the commit timestamp before the prewrites finish: at seed 3, an audit found 608 instead of 600.' },
+      update: { ts: { state: undefined, label: 'commit_ts = 21' }, pt: { state: 'dim', label: undefined } },
+      active: ['ts'],
+      metrics: { commit: '21' },
+    },
+    {
+      label: 'Commit point',
+      kind: 'idea',
+      title: 'The commit point: one write on one key',
+      body: [
+        'Now the transaction commits the <b>primary</b>: it writes the commit record <code>alice@21 → data@20</code> and removes Alice\'s lock, in one Raft write.',
+        'That single write <b>is</b> the moment the transfer happened. Before it, the transaction can still be rolled back by anyone. After it, it is committed, whatever happens to the client.',
+      ],
+      update: {
+        ts: { state: 'dim', label: undefined },
+        ra: kv('ra', 74, 'Alice', 'alice@20 → 400', '—', 'alice@21 → data@20  ✓ COMMITTED', { w: 'new' }),
+        r1: { state: undefined, label: 'commit primary', tone: 'green' },
+      },
+      active: ['r1', 'ra'],
+      metrics: { locks: '1', state: 'COMMITTED' },
+    },
+    {
+      label: 'Secondaries',
+      kind: 'how',
+      title: 'Then the secondaries, in the background',
+      body: [
+        'The client is told "committed" and Bob\'s key is committed in the background: commit record <code>bob@21</code>, lock removed.',
+        'If the client dies right here, nothing is lost. The next reader who finds Bob\'s lock asks Alice\'s key, sees the commit record, and <b>finishes the job</b>. The next lesson shows how.',
+      ],
+      update: {
+        r1: { state: 'dim', label: undefined },
+        rb: kv('rb', 306, 'Bob', 'bob@20 → 200', '—', 'bob@21 → data@20  ✓', { w: 'new' }),
+        r2: { state: undefined, label: 'commit (background)', tone: 'green' },
+      },
+      active: ['r2'],
+      metrics: { locks: '0', state: 'done' },
+    },
+    {
+      label: 'No coordinator',
+      kind: 'recap',
+      title: 'No coordinator, no transaction log',
+      body: [
+        'Classic two-phase commit needs a coordinator that remembers each transaction\'s outcome, and blocks everyone if it dies. Percolator has none: <b>the primary key\'s state is the transaction\'s state</b>.',
+        'Every command, prewrite, commit, rollback, is applied through the range\'s Raft log and is <b>idempotent</b>, so retrying any of them is always safe.',
+      ],
+      clear: true,
+      add: [
+        rows('sum', 120, 70, 560, [
+          { c: ['1', 'start_ts from the oracle', 'snapshot to read from'], tone: 'violet' },
+          { c: ['2', 'read, buffer writes', 'nothing visible yet'], tone: 'blue' },
+          { c: ['3', 'prewrite every key', 'data + lock, conflicts checked'], tone: 'amber' },
+          { c: ['4', 'commit_ts from the oracle', 'after all prewrites'], tone: 'violet' },
+          { c: ['5', 'commit the primary', 'THE commit point'], tone: 'green', s: 'hl' },
+          { c: ['6', 'commit the secondaries', 'or readers will'], tone: 'green' },
+        ], { title: 'a Percolator transaction', cols: [0.2, 1.4, 1.6], rh: 36 }),
+      ],
+      metrics: { state: 'atomic' },
+    },
+  ],
+};
+
+const cleanup = {
+  id: 'locks-and-cleanup',
+  title: 'Crashes, locks and cleanup',
+  sub: 'Clients die mid-commit and leave locks behind. Whoever finds a lock decides what happened by asking a single key.',
+  minutes: 9,
+  level: 'Advanced',
+  metrics: [
+    { id: 'primary', label: 'Primary says' },
+    { id: 'verdict', label: 'Verdict' },
+    { id: 'total', label: 'Audit total' },
+  ],
+  legend: [
+    { tone: 'amber', text: 'lock' },
+    { tone: 'green', text: 'roll forward' },
+    { tone: 'red', text: 'roll back' },
+  ],
+  learn: [
+    ['What a reader does when it finds a lock', 2],
+    ['Rolling back a transaction that died early', 3],
+    ['Why a ROLLBACK record is written', 4],
+    ['Rolling forward a transaction that died late', 5],
+    ['Why GC must resolve locks first', 6],
+    ['Which anomalies snapshot isolation allows', 7],
+  ],
+  steps: [
+    {
+      label: 'Orphan lock',
+      kind: 'problem',
+      title: 'A lock with nobody behind it',
+      body: [
+        'Dave wants Bob\'s balance and finds a <b>lock</b> from transaction 20. Maybe its client is still working. Maybe it crashed an hour ago. Dave cannot just ignore the lock: transaction 20 might commit below Dave\'s snapshot.',
+        'There is no coordinator to ask. But the lock names its <b>primary</b>.',
+      ],
+      add: [
+        node('dave', 120, 360, 'Dave', { sub: 'read bob @ 30', tone: 'blue', w: 140 }),
+        zone('za', 270, 24, 510, 200, 'range r3 · key "alice" (primary)', { tone: 'pink' }),
+        zone('zb', 270, 256, 510, 200, 'range r9 · key "bob"', { tone: 'pink' }),
+        kv('ra', 74, 'Alice', 'alice@20 → 400', 'lock · start 20 · PRIMARY', 'alice@10 → data@10'),
+        kv('rb', 306, 'Bob', 'bob@20 → 200', 'lock · start 20 · primary = alice', 'bob@10 → data@10'),
+        node('dead', 120, 120, 'client of txn 20', { sub: 'crashed', tone: 'slate', w: 170, state: 'down' }),
+        edge('rd', 'dave', 'rb', { label: 'KeyLocked', tone: 'amber', dir: 'back', la: [430, 424] }),
+      ],
+      active: ['rd'],
+      metrics: { primary: '?', verdict: '?', total: '—' },
+    },
+    {
+      label: 'Ask primary',
+      kind: 'how',
+      title: 'Ask the primary: CheckTxnStatus',
+      body: [
+        'Dave sends <code>CheckTxnStatus(alice, 20)</code> to Alice\'s range. The answer is one of three:',
+        '<ul><li><b>locked, still alive</b>: back off and read again later;</li><li><b>committed at C</b>: the transaction happened;</li><li><b>rolled back</b>: it did not, or its lock expired and the range just rolled it back.</li></ul>',
+        'The lock\'s time-to-live is measured on the timestamps themselves, so every replica of the range reaches the same verdict.',
+      ],
+      add: [edge('ck', 'dave', 'ra', { label: 'CheckTxnStatus(alice, 20)', tone: 'blue', dir: 'both', la: [470, 192] })],
+      active: ['ck'],
+      metrics: { primary: 'lock expired' },
+    },
+    {
+      label: 'Roll back',
+      kind: 'how',
+      title: 'Died before the commit point: roll back',
+      body: [
+        'Alice\'s key still holds a lock, and it has expired: the client died <b>before</b> the commit point. The range rolls the primary back, and Dave rolls back the lock he met.',
+        'Both keys keep their old values: Alice 500, Bob 100. As if the transfer never started.',
+      ],
+      update: {
+        ra: kv('ra', 74, 'Alice', 'alice@20 (removed)', '—', 'alice@20 → ROLLBACK', { d: 'strike', w: 'new' }),
+        rb: kv('rb', 306, 'Bob', 'bob@20 (removed)', '—', 'bob@10 → data@10', { d: 'strike' }),
+        ck: { state: 'dim', label: undefined },
+        rd: { label: 'roll back', tone: 'red', dir: 'fwd' },
+      },
+      active: ['rd'],
+      metrics: { primary: 'rolled back', verdict: 'roll back', total: '600 ✓' },
+    },
+    {
+      label: 'ROLLBACK',
+      kind: 'rule',
+      title: 'Why a ROLLBACK record is left behind',
+      body: [
+        'Rolling back writes a <code>ROLLBACK</code> marker at <code>alice@20</code>. Why bother, if the lock is gone?',
+        'Because the network may still hold a <b>slow prewrite</b> of transaction 20 for Alice. Without the marker it would arrive, find no lock, and write one, for a transaction already declared dead. With it, the prewrite is refused: <code>TxnAborted</code>.',
+      ],
+      callout: { kind: 'bug', title: 'Planted bug T3', text: 'Finding nothing and leaving no ROLLBACK record: at seed 2, an audit found 1,113 instead of 1,100.' },
+      add: [tag('late', 125, 150, 'late prewrite → refused', { tone: 'red' })],
+      remove: ['dead'],
+      active: ['late'],
+    },
+    {
+      label: 'Roll forward',
+      kind: 'how',
+      title: 'Died after the commit point: roll forward',
+      body: [
+        'Now the other case. Alice\'s key has the commit record <code>alice@21</code>: the client died <b>after</b> the commit point, before committing Bob.',
+        'The transaction is committed, so Dave <b>finishes it</b>: he commits Bob\'s lock at 21 and reads 200. No money is created or lost.',
+      ],
+      callout: { kind: 'bug', title: 'Planted bug T4', text: 'Readers rolling back locks of committed transactions: at seed 1, an audit found 1,582 instead of 1,600.' },
+      update: {
+        ra: kv('ra', 74, 'Alice', 'alice@20 → 400', '—', 'alice@21 → data@20  ✓ COMMITTED', { w: 'hl' }),
+        rb: kv('rb', 306, 'Bob', 'bob@20 → 200', '—', 'bob@21 → data@20  (rolled forward)', { w: 'new' }),
+        rd: { label: 'roll forward', tone: 'green' },
+        ck: { state: undefined, label: 'committed at 21' },
+      },
+      remove: ['late'],
+      active: ['rd', 'ck'],
+      metrics: { primary: 'committed @21', verdict: 'roll forward', total: '600 ✓' },
+    },
+    {
+      label: 'GC',
+      kind: 'rule',
+      title: 'Garbage collection must resolve locks first',
+      body: [
+        'Old versions must eventually be deleted. But the primary\'s commit record is the only proof that a transaction committed. Delete it while a secondary lock still points at it, and a reader would conclude "rolled back" for a transaction that committed: <b>half a transfer</b>.',
+        'So GC runs in order: raise a <b>floor</b> on every range (no new prewrites below it), <b>resolve</b> every lock below it, and only then publish the <b>safe point</b> below which old versions are dropped.',
+      ],
+      callout: { kind: 'bug', title: 'Planted bug T5', text: 'Setting the safe point without resolving old locks: seed 263 of the bank simulation, an audit found 912 instead of 900.' },
+      clear: true,
+      add: [
+        node('g1', 140, 150, '1. floor', { sub: 'refuse prewrites < G', tone: 'violet', w: 170 }),
+        node('g2', 400, 150, '2. resolve', { sub: 'every lock < G', tone: 'amber', w: 170 }),
+        node('g3', 660, 150, '3. safe point', { sub: 'drop versions < G', tone: 'green', w: 170 }),
+        edge('a', 'g1', 'g2', { tone: 'slate' }),
+        edge('b', 'g2', 'g3', { tone: 'slate' }),
+        rows('v', 230, 290, 340, [
+          { c: ['k@50', 'kept (newer than G)'], tone: 'blue' },
+          { c: ['k@35', 'kept (newest ≤ G)'], tone: 'blue' },
+          { c: ['k@12', 'dropped'], s: 'strike' },
+        ], { title: 'one key, safe point G = 40', cols: [0.5, 1.4] }),
+      ],
+      active: ['a', 'b'],
+      metrics: { primary: '—', verdict: '—', total: '—' },
+    },
+    {
+      label: 'Anomalies',
+      kind: 'idea',
+      title: 'What snapshot isolation allows',
+      body: [
+        'Snapshot isolation forbids <b>dirty reads</b>, <b>lost updates</b> and <b>read skew</b>, and a test checks each one. It is PostgreSQL\'s REPEATABLE READ.',
+        'It does allow <b>write skew</b>: two doctors are on call, the rule is "at least one". Each, on its own snapshot, sees the other on call and goes off duty. Both commit, since they wrote different rows. Nobody is on call.',
+      ],
+      callout: { kind: 'interview', text: 'Write skew is why serializable isolation exists (SSI in PostgreSQL and CockroachDB). DistDB stops at snapshot isolation, and its tests assert that write skew happens, so nobody mistakes it for serializable.' },
+      clear: true,
+      add: [
+        rows('an', 120, 80, 560, [
+          { c: ['dirty read', 'forbidden'], tone: 'green' },
+          { c: ['lost update', 'forbidden: first committer wins'], tone: 'green' },
+          { c: ['read skew', 'forbidden: one snapshot'], tone: 'green' },
+          { c: ['stale snapshot', 'forbidden: one oracle'], tone: 'green' },
+          { c: ['write skew', 'allowed (as in REPEATABLE READ)'], tone: 'amber', s: 'hl' },
+        ], { title: 'TxnAnomalyTest, one test per anomaly', cols: [1, 2], rh: 36 }),
+      ],
+    },
+    {
+      label: '2,000 seeds',
+      kind: 'proof',
+      title: 'A bank, under fire, 2,000 times',
+      body: [
+        'The Phase 7 gate runs a bank on the faulty sharded cluster: transfers and audits, while one transaction in twenty has its client <b>killed mid-commit</b>, GC drops old versions every second, and ranges split and move.',
+        'Every audit must find exactly the money the bank opened with. In <b>2,000 seeds</b>, none was ever off.',
+      ],
+      clear: true,
+      add: [
+        rows('n', 150, 80, 500, [
+          { c: ['transfers committed', '144,429'], tone: 'pink' },
+          { c: ['audits, each exact', '50,701'], tone: 'green', s: 'hl' },
+          { c: ['clients killed mid-commit', '2,142'], tone: 'red' },
+          { c: ['splits', '13,601'], tone: 'blue' },
+          { c: ['membership changes', '369,687'], tone: 'teal' },
+          { c: ['power cuts', '10,496'], tone: 'red' },
+          { c: ['GC rounds', '16,843'], tone: 'violet' },
+        ], { title: 'the Phase 7 gate', cols: [1.8, 1], rh: 36 }),
+      ],
+      metrics: { total: 'always exact' },
+    },
+  ],
+};
+
+export default {
+  id: 'transactions',
+  num: '05',
+  title: 'Transactions',
+  tone: 'pink',
+  blurb: 'A timestamp oracle and Percolator: atomic, snapshot-isolated transactions across Raft groups, with no coordinator.',
+  lessons: [tso, percolator, cleanup],
+};
